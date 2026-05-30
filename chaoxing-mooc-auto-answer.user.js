@@ -358,35 +358,41 @@
     }
   }
 
-  function getWorkIframe() {
+  // 获取所有 work iframe（一个 cards 页面可能有多个题目 iframe）
+  function getAllWorkIframes() {
     const cardsDoc = getCardsDocument();
-    if (!cardsDoc) return null;
+    if (!cardsDoc) return [];
 
-    // 查找指向 work API 的 iframe
-    const iframes = cardsDoc.querySelectorAll('iframe');
-    for (const iframe of iframes) {
+    const allIframes = cardsDoc.querySelectorAll('iframe');
+    const result = [];
+
+    for (const iframe of allIframes) {
       const src = iframe.getAttribute('src') || '';
       const dataSrc = iframe.getAttribute('_src') || '';
-      if (src.includes('/mooc-ans/api/work') || dataSrc.includes('/mooc-ans/api/work') ||
-          src.includes('doHomeWorkNew') || dataSrc.includes('doHomeWorkNew')) {
-        return iframe;
+      const jobid = iframe.getAttribute('jobid') || '';
+
+      const isWorkApi = src.includes('/mooc-ans/api/work') || dataSrc.includes('/mooc-ans/api/work') ||
+                        src.includes('doHomeWorkNew') || dataSrc.includes('doHomeWorkNew');
+      const isLocalWork = src.includes('index_004') || src.includes('index_002') ||
+                          src.includes('index_003') || (src.includes('index.html') && jobid);
+
+      if (isWorkApi || isLocalWork) {
+        // 提取标题
+        let title = '';
+        try {
+          const data = JSON.parse(iframe.getAttribute('data') || '{}');
+          title = data.title || '';
+        } catch (e) { /* ignore */ }
+        result.push({ iframe, jobid, title });
       }
     }
-    // 也检查嵌套在 cards_data 目录下的本地文件
-    for (const iframe of iframes) {
-      const src = iframe.getAttribute('src') || '';
-      if (src.includes('index_004') || src.includes('index_002') || src.includes('index_003') ||
-          src.includes('index.html') && iframe.getAttribute('jobid')) {
-        return iframe;
-      }
-    }
-    return null;
+
+    return result;
   }
 
-  function getInnerWorkDocument() {
-    const workIframe = getWorkIframe();
+  // 从单个 work iframe 获取题目文档
+  function getWorkDocument(workIframe) {
     if (!workIframe) return null;
-
     try {
       const workLoaderDoc = workIframe.contentDocument || workIframe.contentWindow.document;
       if (!workLoaderDoc) return null;
@@ -417,6 +423,30 @@
     } catch (e) {
       return null;
     }
+  }
+
+  // 保持向后兼容：获取第一个可用的题目文档
+  function getWorkIframe() {
+    const all = getAllWorkIframes();
+    return all.length > 0 ? all[0].iframe : null;
+  }
+
+  function getInnerWorkDocument() {
+    const workIframe = getWorkIframe();
+    return getWorkDocument(workIframe);
+  }
+
+  // 获取当前页面所有可访问的题目文档
+  function getAllWorkDocuments() {
+    const workIframes = getAllWorkIframes();
+    const docs = [];
+    for (const item of workIframes) {
+      const doc = getWorkDocument(item.iframe);
+      if (doc && doc.querySelector('.TiMu.newTiMu')) {
+        docs.push({ doc, title: item.title, jobid: item.jobid });
+      }
+    }
+    return docs;
   }
 
   async function waitForWorkDocument(timeout = 20000) {
@@ -519,20 +549,28 @@
   function parseFillBlankQuestion(tiMuEl, doc) {
     const qid = getQuestionId(tiMuEl);
     const text = extractQuestionText(tiMuEl);
-    const blankDivs = tiMuEl.querySelectorAll('.blankItemDiv');
-    const blanks = blankDivs.length;
 
-    // 收集所有 answerEditor textarea 的 name
+    // 从每个 blankItemDiv 中精确提取编辑器名称，避免匹配到无关的 textarea
+    const blankDivs = tiMuEl.querySelectorAll('.blankItemDiv');
     const editorNames = [];
-    const textareas = tiMuEl.querySelectorAll('textarea[name^="answerEditor"]');
-    textareas.forEach(ta => editorNames.push(ta.getAttribute('name')));
+    blankDivs.forEach(div => {
+      const ta = div.querySelector('textarea[name^="answerEditor"]');
+      if (ta) {
+        const name = ta.getAttribute('name');
+        // 只接受带空格编号后缀的编辑器名 (如 answerEditor4034372151)
+        // 排除 answerEditor{qid} (无后缀，那是简答题编辑器)
+        if (name && name !== ('answerEditor' + qid)) {
+          editorNames.push(name);
+        }
+      }
+    });
 
     return {
       id: qid,
       type: QuestionType.FILL_BLANK,
       typeLabel: '填空题',
       text: text,
-      blanks: blanks,
+      blanks: blankDivs.length,
       editorNames: editorNames,
       element: tiMuEl,
     };
@@ -645,6 +683,21 @@
         return;
       }
 
+      // 跳过无编辑器/无选项的题目（如已批阅页面）
+      if (question.type === QuestionType.FILL_BLANK && question.editorNames.length === 0) {
+        logger.warn(`填空题 ${question.id} 没有编辑器，跳过（可能已批阅）`);
+        return;
+      }
+      if (question.type === QuestionType.SHORT_ANSWER && !workDoc.querySelector(`textarea#${question.editorId}`)) {
+        logger.warn(`简答题 ${question.id} 没有编辑器，跳过（可能已批阅）`);
+        return;
+      }
+      if ((question.type === QuestionType.SINGLE_CHOICE || question.type === QuestionType.MULTI_CHOICE ||
+           question.type === QuestionType.TRUE_FALSE) && question.options.length === 0) {
+        logger.warn(`选择题 ${question.id} 没有选项，跳过（可能已批阅）`);
+        return;
+      }
+
       question.index = idx + 1;
       questions.push(question);
       logger.log(`题目 ${question.index}: [${question.typeLabel}] ${question.text.substring(0, 80)}...`);
@@ -683,7 +736,7 @@
       '输出规范（严格 JSON 格式）：\n' +
       '- 单选题/判断题：{"answers": [{"index": 1, "answer": "A"}]}，判断题答案用 "A"(正确) 或 "B"(错误)\n' +
       '- 多选题：{"answers": [{"index": 1, "answer": ["A", "C"]}]}\n' +
-      '- 填空题：{"answers": [{"index": 1, "answer": ["答案1", "答案2"]}]}\n' +
+      '- 填空题：所有空格的答案放在一个 index 条目中，{"answers": [{"index": 1, "answer": ["答案1", "答案2", "答案3", ...]}]}，注意：一个填空题只对应一个 index，将所有空的答案放在同一个数组中\n' +
       '- 简答题：{"answers": [{"index": 1, "answer": "完整答案文字"}]}\n' +
       '- 阅读理解：{"answers": [{"index": 1, "answer": [{"subIndex": 1, "answer": "A"}, ...]}]}\n' +
       '- 只输出 JSON，不要任何其他文字、解释或 markdown 代码块。';
@@ -697,7 +750,7 @@
         });
       }
       if (q.type === QuestionType.FILL_BLANK) {
-        userMessage += `  (共 ${q.blanks || 1} 个空)\n`;
+        userMessage += `  (共 ${q.blanks || 1} 个空，必须将所有答案放在同一个 answer 数组中，如 "answer": ["答案1", "答案2", ...])\n`;
       }
       if (q.type === QuestionType.READING_COMP && q.subQuestions) {
         q.subQuestions.forEach(subQ => {
@@ -804,23 +857,31 @@
   }
 
   function fillEditorContent(editorName, text, doc) {
-    // 方法1: 使用 UEditor API
-    try {
-      const editor = doc.defaultView.UE && doc.defaultView.UE.getEditor(editorName);
-      if (editor && typeof editor.setContent === 'function') {
-        editor.setContent(text);
-        // 同步到 inpDiv
-        const inpDivId = editorName.replace('answerEditor', 'inpDiv');
-        const inpDiv = doc.getElementById(inpDivId);
-        if (inpDiv) inpDiv.innerHTML = text;
-        logger.log(`UEditor 填入: ${editorName} = ${text.substring(0, 50)}`);
-        return true;
-      }
-    } catch (e) {
-      logger.warn(`UEditor API 失败，尝试备用方案: ${e.message}`);
+    if (!editorName) {
+      logger.warn('编辑器名称为空');
+      return false;
     }
 
-    // 方法2: 直接设置 textarea 值
+    // 方法1: 使用 UEditor API
+    // UE 对象在 iframe window 的全局作用域中
+    try {
+      const win = doc.defaultView || doc.parentWindow;
+      const UE = win.UE;
+      if (UE) {
+        const editor = UE.getEditor(editorName);
+        if (editor && typeof editor.setContent === 'function') {
+          editor.setContent(text);
+          // 触发 contentChange 使 inpDiv 同步
+          editor.fireEvent('contentChange');
+          logger.log(`UEditor 填入: ${editorName} = ${text.substring(0, 50)}`);
+          return true;
+        }
+      }
+    } catch (e) {
+      logger.warn(`UEditor API 失败: ${e.message}`);
+    }
+
+    // 方法2: 直接设置 textarea 值并触发事件
     const textarea = doc.querySelector(`textarea[name="${editorName}"], textarea#${editorName}`);
     if (textarea) {
       const nativeSetter = Object.getOwnPropertyDescriptor(
@@ -830,10 +891,15 @@
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
       textarea.dispatchEvent(new Event('change', { bubbles: true }));
 
-      // 同步到 inpDiv
+      // 同步到对应的 inpDiv
       const inpDivId = editorName.replace('answerEditor', 'inpDiv');
       const inpDiv = doc.getElementById(inpDivId);
-      if (inpDiv) inpDiv.innerHTML = text;
+      if (inpDiv) {
+        inpDiv.textContent = '';
+        const p = doc.createElement('p');
+        p.textContent = text;
+        inpDiv.appendChild(p);
+      }
 
       logger.log(`直接填入: ${editorName} = ${text.substring(0, 50)}`);
       return true;
@@ -844,10 +910,21 @@
   }
 
   function fillFillBlankAnswers(question, answers, doc) {
+    // 标准化为数组
     const answerList = Array.isArray(answers) ? answers : [answers];
-    for (let i = 0; i < answerList.length && i < question.editorNames.length; i++) {
-      fillEditorContent(question.editorNames[i], answerList[i], doc);
+
+    if (question.editorNames.length === 0) {
+      logger.warn(`填空题 ${question.id} 没有找到编辑器`);
+      return;
     }
+
+    for (let i = 0; i < question.editorNames.length; i++) {
+      // 如果 AI 返回的答案不够，用最后一个答案填充剩余的空
+      const text = i < answerList.length ? answerList[i] : answerList[answerList.length - 1];
+      fillEditorContent(question.editorNames[i], text, doc);
+    }
+
+    logger.log(`填空题 ${question.id} 已填 ${question.editorNames.length} 个空`);
   }
 
   function fillShortAnswerAnswer(question, text, doc) {
@@ -969,93 +1046,148 @@
     return false;
   }
 
-  // ---- 综合检测：在当前章节所有卡片中寻找题目 ----
+  // ---- 综合检测：在当前章节所有卡片中寻找所有题目 ----
 
-  async function findWorkInCurrentChapter() {
-    const cards = getCardList();
-    if (cards.length === 0) {
-      // 没有卡片列表，直接检测当前 iframe
-      const doc = getInnerWorkDocument();
-      if (doc && doc.querySelector('.TiMu.newTiMu')) return doc;
-      return null;
+  async function findAllWorkInCurrentChapter() {
+    // 直接在当前页面查找所有 work iframe
+    const allDocs = getAllWorkDocuments();
+    if (allDocs.length > 0) {
+      logger.log(`当前页面发现 ${allDocs.length} 个题目区块`);
+      for (const item of allDocs) {
+        logger.log(`  - ${item.title || '(无标题)'}`);
+      }
+      return allDocs;
     }
+
+    // 如果没有找到，尝试切换卡片
+    const cards = getCardList();
+    if (cards.length === 0) return [];
 
     for (let i = 0; i < cards.length; i++) {
-      // 先检查当前活跃的卡片
-      if (i === 0) {
-        const doc = getInnerWorkDocument();
-        if (doc && doc.querySelector('.TiMu.newTiMu')) return doc;
-      }
+      if (i > 0) await switchToCard(i);
 
-      // 切换到下一个卡片
-      if (i > 0) {
-        await switchToCard(i);
-      }
-
-      const doc = getInnerWorkDocument();
-      if (doc && doc.querySelector('.TiMu.newTiMu')) {
-        logger.log(`在卡片 "${cards[i].name}" 中发现题目`);
-        return doc;
-      }
-
-      // 检查是否有 .ans-job-icon (未完成任务标记)
-      const cardsDoc = getCardsDocument();
-      if (cardsDoc) {
-        const jobIcons = cardsDoc.querySelectorAll('.ans-job-icon');
-        if (jobIcons.length > 0) {
-          logger.log(`卡片 "${cards[i].name}" 有 ${jobIcons.length} 个任务点`);
-        }
+      const docs = getAllWorkDocuments();
+      if (docs.length > 0) {
+        logger.log(`在卡片 "${cards[i].name}" 中发现 ${docs.length} 个题目区块`);
+        return docs;
       }
     }
 
-    return null;
+    return [];
+  }
+
+  // 向后兼容：返回第一个题目文档
+  async function findWorkInCurrentChapter() {
+    const all = await findAllWorkInCurrentChapter();
+    return all.length > 0 ? all[0].doc : null;
   }
 
   async function findWorkAcrossChapters() {
     // 首先在当前章节的所有卡片中查找
-    const doc = await findWorkInCurrentChapter();
-    if (doc) return doc;
+    const docs = await findAllWorkInCurrentChapter();
+    if (docs.length > 0) return docs;
 
     // 如果当前章节没有，查找下一个章节
     logger.log('当前章节无题目，查找下一个章节...');
     const nextChapter = findNextChapterWithWork();
-    if (!nextChapter) return null;
+    if (!nextChapter) return [];
 
     await navigateToChapter(nextChapter.chapterId);
     await new Promise(r => setTimeout(r, 3000));
 
-    return await findWorkInCurrentChapter();
+    return await findAllWorkInCurrentChapter();
+  }
+
+  // ==================== 答案映射 ====================
+
+  // 将 AI 返回的原始答案列表映射到题目的实际答案
+  // 关键：填空题只有一个题目但 AI 可能返回多条（每个空一条），需要合并
+  function mapAIAnswersToQuestions(aiAnswers, questions) {
+    const answerMap = new Map();
+
+    // 初始化：填空题用空数组，其它用 null
+    for (const q of questions) {
+      answerMap.set(q.index, q.type === QuestionType.FILL_BLANK ? [] : null);
+    }
+
+    for (const a of aiAnswers) {
+      const blockIdx = a.index - 1;
+      const val = a.answer;
+
+      if (blockIdx >= 0 && blockIdx < questions.length) {
+        const q = questions[blockIdx];
+        if (q.type === QuestionType.FILL_BLANK) {
+          // 填空题：此条目可能包含部分或全部答案，作为起始数组
+          const arr = Array.isArray(val) ? [...val] : [val];
+          // 如果已有值（前面出界条目已追加），合并到后面
+          const existing = answerMap.get(q.index);
+          answerMap.set(q.index, existing.length > 0 ? [...existing, ...arr] : arr);
+        } else {
+          answerMap.set(q.index, val);
+        }
+      } else if (blockIdx >= questions.length) {
+        // 出界条目：找到最近的一道填空题，追加到其答案数组
+        for (let qi = questions.length - 1; qi >= 0; qi--) {
+          if (questions[qi].type === QuestionType.FILL_BLANK) {
+            const existing = answerMap.get(questions[qi].index);
+            if (Array.isArray(existing)) {
+              const toAdd = Array.isArray(val) ? val : [val];
+              for (const item of toAdd) {
+                existing.push(item);
+              }
+              answerMap.set(questions[qi].index, existing);
+            }
+            break;
+          }
+        }
+      }
+      // 忽略 blockIdx < 0 的条目
+    }
+
+    return answerMap;
   }
 
   // ==================== 主流程 ====================
 
   async function detectAndParse() {
     logger.log('正在检测题目...');
-    const workDoc = await waitForWorkDocument(15000);
 
-    if (!workDoc) {
+    // 获取当前页面所有题目文档
+    const workDocs = await findAllWorkInCurrentChapter();
+    if (workDocs.length === 0) {
       logger.warn('未检测到答题页面，请确保当前页面有题目');
       return false;
     }
 
-    const questions = parseAllQuestions(workDoc);
-    if (questions.length === 0) {
+    let allQuestions = [];
+    for (const item of workDocs) {
+      const questions = parseAllQuestions(item.doc);
+      if (questions.length > 0) {
+        const baseIndex = allQuestions.length;
+        questions.forEach((q, i) => {
+          q.index = baseIndex + i + 1;
+        });
+        allQuestions = allQuestions.concat(questions);
+      }
+    }
+
+    if (allQuestions.length === 0) {
       logger.warn('未解析到任何题目');
       return false;
     }
 
-    appState.questions = questions;
-    buildAnswerSheet(questions.length);
+    appState.questions = allQuestions;
+    buildAnswerSheet(allQuestions.length);
 
     // 检测已答题目
-    for (const q of questions) {
-      const answerInput = workDoc.querySelector(`input#answer${q.id}`);
+    for (const q of allQuestions) {
+      const answerInput = q.element.ownerDocument.querySelector(`input#answer${q.id}`);
       if (answerInput && answerInput.value) {
         markAnswered(q.index);
       }
     }
 
-    logger.log(`共检测到 ${questions.length} 道题目`);
+    logger.log(`共检测到 ${allQuestions.length} 道题目（${workDocs.length} 个区块）`);
     return true;
   }
 
@@ -1065,71 +1197,71 @@
       return false;
     }
 
-    const workDoc = getInnerWorkDocument();
-    if (!workDoc) {
-      logger.error('无法访问题目页面');
-      return false;
+    // 按所属文档分组
+    const groups = new Map();
+    for (const q of appState.questions) {
+      const doc = q.element.ownerDocument;
+      if (!groups.has(doc)) groups.set(doc, []);
+      groups.get(doc).push(q);
     }
 
-    // 构建提示词并调用 API
-    try {
-      const messages = buildBatchPrompt(appState.questions);
-      const data = await callDeepSeek(messages);
-      const answers = parseAIResponse(data);
+    for (const [workDoc, questions] of groups) {
+      // 构建这个区块的全局索引起始值
+      const minIndex = questions[0].index;
 
-      // 构建答案映射
-      const answerMap = new Map();
-      for (const item of answers) {
-        answerMap.set(item.index, item.answer);
-      }
+      try {
+        const messages = buildBatchPrompt(questions);
+        const data = await callDeepSeek(messages);
+        const aiAnswers = parseAIResponse(data);
 
-      // 逐个填写答案
-      for (const q of appState.questions) {
-        const answer = answerMap.get(q.index);
-        if (answer === undefined) {
-          logger.warn(`题目 ${q.index} 未获取到答案`);
-          continue;
-        }
+        const answerMap = mapAIAnswersToQuestions(aiAnswers, questions);
 
-        const qEl = q.element;
-        try {
-          switch (q.type) {
-            case QuestionType.SINGLE_CHOICE:
-            case QuestionType.TRUE_FALSE:
-            case QuestionType.MULTI_CHOICE:
-              fillChoiceAnswer(qEl, answer, q.isMulti);
-              break;
-            case QuestionType.FILL_BLANK:
-              fillFillBlankAnswers(q, answer, workDoc);
-              break;
-            case QuestionType.SHORT_ANSWER:
-              fillShortAnswerAnswer(q, answer, workDoc);
-              break;
-            case QuestionType.READING_COMP:
-              fillReadingAnswers(q, answer, workDoc);
-              break;
-            default:
-              logger.warn(`不支持的题型: ${q.type}`);
-              continue;
+        for (const q of questions) {
+          const answer = answerMap.get(q.index);
+          if (answer === undefined) {
+            logger.warn(`题目 ${q.index} 未获取到答案`);
+            continue;
           }
-          markAnswered(q.index);
-        } catch (e) {
-          logger.error(`题目 ${q.index} 填写失败: ${e.message}`);
-        }
-      }
 
-      logger.log('所有题目处理完毕');
-      return true;
-    } catch (e) {
-      logger.error(`答题失败: ${e.message}`);
-      return false;
+          try {
+            switch (q.type) {
+              case QuestionType.SINGLE_CHOICE:
+              case QuestionType.TRUE_FALSE:
+              case QuestionType.MULTI_CHOICE:
+                fillChoiceAnswer(q.element, answer, q.isMulti);
+                break;
+              case QuestionType.FILL_BLANK:
+                fillFillBlankAnswers(q, answer, workDoc);
+                break;
+              case QuestionType.SHORT_ANSWER:
+                fillShortAnswerAnswer(q, answer, workDoc);
+                break;
+              case QuestionType.READING_COMP:
+                fillReadingAnswers(q, answer, workDoc);
+                break;
+              default:
+                logger.warn(`不支持的题型: ${q.type}`);
+                continue;
+            }
+            markAnswered(q.index);
+          } catch (e) {
+            logger.error(`题目 ${q.index} 填写失败: ${e.message}`);
+          }
+        }
+
+        await saveWorkInDoc(workDoc);
+      } catch (e) {
+        logger.error(`答题失败: ${e.message}`);
+        return false;
+      }
     }
+
+    logger.log('所有题目处理完毕');
+    return true;
   }
 
-  async function saveWork() {
-    const workDoc = getInnerWorkDocument();
+  async function saveWorkInDoc(workDoc) {
     if (!workDoc) return;
-
     const saveBtn = workDoc.querySelector('#tempsave');
     if (saveBtn) {
       saveBtn.click();
@@ -1138,64 +1270,134 @@
     }
   }
 
+  async function saveWork() {
+    const workDoc = getInnerWorkDocument();
+    await saveWorkInDoc(workDoc);
+  }
+
   async function autoAnswerLoop() {
     appState.running = true;
     logger.log('===== 自动答题开始 =====');
 
     while (appState.running) {
-      // 在当前章节的卡片中查找题目
-      const workDoc = await findWorkAcrossChapters();
-      if (!workDoc) {
+      // 在当前章节的卡片中查找所有题目区块
+      const workDocs = await findWorkAcrossChapters();
+      if (workDocs.length === 0) {
         logger.log('没有更多题目，自动答题结束');
         break;
       }
 
-      // 解析并答题
-      const questions = parseAllQuestions(workDoc);
-      if (questions.length === 0) {
-        logger.warn('未解析到题目');
+      // 逐个处理每个 work iframe 中的题目
+      let allQuestionsInPage = [];
+      for (const item of workDocs) {
+        const questions = parseAllQuestions(item.doc);
+        if (questions.length === 0) {
+          logger.warn(`题目区块 "${item.title}" 未解析到题目，跳过`);
+          continue;
+        }
+
+        // 为当前区块的题目分配全局索引
+        const baseIndex = allQuestionsInPage.length;
+        questions.forEach((q, i) => {
+          q.index = baseIndex + i + 1;
+        });
+
+        logger.log(`区块 "${item.title}": ${questions.length} 题 (索引 ${questions[0].index}-${questions[questions.length - 1].index})`);
+        allQuestionsInPage = allQuestionsInPage.concat(questions);
+      }
+
+      if (allQuestionsInPage.length === 0) {
+        logger.warn('整个页面未解析到任何题目');
+        // 尝试下一个章节
+        const nextChapter = findNextChapterWithWork();
+        if (!nextChapter) break;
+        await navigateToChapter(nextChapter.chapterId);
+        await new Promise(r => setTimeout(r, 3000));
         continue;
       }
 
-      appState.questions = questions;
-      buildAnswerSheet(questions.length);
+      // 构建答题卡
+      appState.questions = allQuestionsInPage;
+      buildAnswerSheet(allQuestionsInPage.length);
 
       // 检测已答题目
-      for (const q of questions) {
-        const answerInput = workDoc.querySelector(`input#answer${q.id}`);
+      for (const q of allQuestionsInPage) {
+        const answerInput = q.element.ownerDocument.querySelector(`input#answer${q.id}`);
         if (answerInput && answerInput.value) {
           markAnswered(q.index);
         }
       }
 
-      logger.log(`共检测到 ${questions.length} 道题目`);
+      logger.log(`本页共 ${allQuestionsInPage.length} 道题目`);
 
-      // 答题
-      await solveAllQuestions();
-
-      // 暂存
-      await saveWork();
-
-      // 在当前章节的其他卡片中继续查找
-      const cardsDoc = getCardsDocument();
-      if (cardsDoc) {
-        const jobIcons = cardsDoc.querySelectorAll('.ans-job-icon');
-        const unfinshedIcons = Array.from(jobIcons).filter(
-          icon => !icon.parentElement.classList.contains('ans-job-finished')
+      // 按区块逐个处理：解析 → AI 调用 → 填写答案
+      for (const item of workDocs) {
+        // 找到属于这个区块的题目
+        const blockQuestions = allQuestionsInPage.filter(q =>
+          q.element.ownerDocument === item.doc
         );
-        if (unfinshedIcons.length > 0) {
-          logger.log(`当前章节还有 ${unfinshedIcons.length} 个未完成任务`);
+        if (blockQuestions.length === 0) continue;
+
+        // 获取这个区块的工作文档引用
+        const workDoc = item.doc;
+        const blockTitle = item.title || '题目';
+
+        logger.log(`正在处理区块: ${blockTitle} (${blockQuestions.length} 题)`);
+
+        // 为这个区块调用 AI
+        try {
+          const messages = buildBatchPrompt(blockQuestions);
+          const data = await callDeepSeek(messages);
+          const aiAnswers = parseAIResponse(data);
+
+          // 使用智能映射：正确处理填空题多条目合并
+          const answerMap = mapAIAnswersToQuestions(aiAnswers, blockQuestions);
+
+          // 逐个填写答案
+          for (const q of blockQuestions) {
+            const answer = answerMap.get(q.index);
+            if (answer === undefined) {
+              logger.warn(`题目 ${q.index} 未获取到答案`);
+              continue;
+            }
+
+            try {
+              switch (q.type) {
+                case QuestionType.SINGLE_CHOICE:
+                case QuestionType.TRUE_FALSE:
+                case QuestionType.MULTI_CHOICE:
+                  fillChoiceAnswer(q.element, answer, q.isMulti);
+                  break;
+                case QuestionType.FILL_BLANK:
+                  fillFillBlankAnswers(q, answer, workDoc);
+                  break;
+                case QuestionType.SHORT_ANSWER:
+                  fillShortAnswerAnswer(q, answer, workDoc);
+                  break;
+                case QuestionType.READING_COMP:
+                  fillReadingAnswers(q, answer, workDoc);
+                  break;
+                default:
+                  logger.warn(`不支持的题型: ${q.type}`);
+                  continue;
+              }
+              markAnswered(q.index);
+            } catch (e) {
+              logger.error(`题目 ${q.index} 填写失败: ${e.message}`);
+            }
+          }
+
+          // 保存当前区块的答案
+          await saveWorkInDoc(workDoc);
+
+        } catch (e) {
+          logger.error(`区块 "${blockTitle}" 答题失败: ${e.message}`);
         }
       }
 
-      // 尝试切换到当前章节的下一个卡片
-      const nextCard = findNextCardWithWork();
-      if (nextCard) {
-        await switchToCard(getCardList().indexOf(nextCard));
-        continue;
-      }
+      logger.log('当前页面所有题目区块处理完毕');
 
-      // 没有更多卡片，查找下一个章节
+      // 查找下一个章节
       const nextChapter = findNextChapterWithWork();
       if (!nextChapter) {
         logger.log('没有更多待做章节，自动答题结束');
@@ -1256,6 +1458,11 @@
     fillReadingAnswers,
     findNextChapterWithWork,
     findNextCardWithWork,
+    getAllWorkIframes,
+    getAllWorkDocuments,
+    getWorkDocument,
+    findAllWorkInCurrentChapter,
+    saveWorkInDoc,
     findWorkInCurrentChapter,
     findWorkAcrossChapters,
     switchToCard,
